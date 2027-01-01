@@ -12,4 +12,5 @@ pub mod spawn;
 pub mod status;
 pub mod system;
 pub mod topup;
+pub mod verify;
 pub mod wallet;
