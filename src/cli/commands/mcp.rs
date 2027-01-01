@@ -108,8 +108,9 @@ fn default_timeout_secs() -> u64 {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct BatchParams {
-    /// Provider ID to spawn against.
-    pub provider: String,
+    /// Provider IDs to spawn against. Pass several to spread the shards
+    /// over independent machines; shard `i` goes to the `i % count`-th.
+    pub providers: Vec<String>,
     /// N pre-minted Cashu tokens, one per shard; mutually exclusive with `split_token`.
     #[serde(default)]
     pub tokens: Option<Vec<String>>,
@@ -335,7 +336,7 @@ impl PaygressMcpServer {
     }
 
     #[tool(
-        description = "Fan out N Paygress workloads in parallel for map-reduce shards, CI matrices, or batch jobs. Either pass `tokens` (a list of N pre-minted Cashu tokens) or `split_token` + `shards` (one big token split into N shards before fan-out). Returns the same shard manifest as `paygress-cli batch` — index, status, host, ssh credentials, expiry, error per shard."
+        description = "Fan out N Paygress workloads in parallel for map-reduce shards, CI matrices, or batch jobs. Either pass `tokens` (a list of N pre-minted Cashu tokens) or `split_token` + `shards` (one big token split into N shards before fan-out). Pass several `providers` to run the shards on independent machines, so identical jobs can be compared across operators. Returns the same shard manifest as `paygress-cli batch` — index, provider, status, host, ssh credentials, expiry, error per shard."
     )]
     async fn batch_spawn(
         &self,
@@ -344,14 +345,15 @@ impl PaygressMcpServer {
         // Reuse the CLI's token materialization so the split path
         // behaves identically.
         let cli_args = batch::BatchArgs {
-            provider: params.provider.clone(),
+            providers: params.providers.clone(),
             tokens: params.tokens.as_ref().map(|v| v.join(",")),
             tokens_file: None,
             split_token: params.split_token.clone(),
             shards: params.shards,
             tier: params.tier.clone(),
             template: params.template.clone(),
-            output: std::path::PathBuf::from("/tmp/paygress-mcp-batch-unused"),
+            // Unused: the MCP path never writes a manifest to disk.
+            output: None,
             timeout_secs: params.timeout_secs,
             image: default_image(),
             nostr_key: self.nostr_key.clone(),
@@ -363,8 +365,14 @@ impl PaygressMcpServer {
             .map_err(|e| McpError::invalid_params(format!("token resolution: {}", e), None))?;
         let n = tokens.len();
 
+        if params.providers.is_empty() {
+            return Err(McpError::invalid_params(
+                "at least one provider is required".to_string(),
+                None,
+            ));
+        }
         let cfg = FanOutConfig {
-            provider: params.provider.clone(),
+            providers: params.providers.clone(),
             tier: params.tier.clone(),
             template: params.template.clone(),
             image: default_image(),
@@ -386,7 +394,7 @@ impl PaygressMcpServer {
             .filter(|s| s["status"].as_str() == Some("spawned"))
             .count();
         tool_json(serde_json::json!({
-            "provider": params.provider,
+            "providers": params.providers,
             "template": params.template,
             "tier": params.tier,
             "shard_count": n,
@@ -532,9 +540,11 @@ fn shard_result_json(result: ShardResult) -> serde_json::Value {
         }
     };
     let index = spawn.index;
+    let provider = spawn.provider;
     match spawn.outcome {
         Ok(NostrSpawnOutcome::Success(access)) => serde_json::json!({
             "index": index,
+            "provider": provider,
             "status": "spawned",
             "ssh_user": spawn.ssh_user,
             "ssh_pass": spawn.ssh_pass,
@@ -542,25 +552,30 @@ fn shard_result_json(result: ShardResult) -> serde_json::Value {
         }),
         Ok(NostrSpawnOutcome::ProviderOffline) => serde_json::json!({
             "index": index,
+            "provider": provider,
             "status": "offline",
         }),
         Ok(NostrSpawnOutcome::ProviderError(err)) => serde_json::json!({
             "index": index,
+            "provider": provider,
             "status": "provider_error",
             "error_type": err.error_type,
             "message": err.message,
         }),
         Ok(NostrSpawnOutcome::UnknownResponse(content)) => serde_json::json!({
             "index": index,
+            "provider": provider,
             "status": "unknown_response",
             "content": content,
         }),
         Ok(NostrSpawnOutcome::Timeout) => serde_json::json!({
             "index": index,
+            "provider": provider,
             "status": "timeout",
         }),
         Err(e) => serde_json::json!({
             "index": index,
+            "provider": provider,
             "status": "transport_error",
             "error": e.to_string(),
         }),
@@ -637,13 +652,23 @@ mod tests {
     #[test]
     fn batch_params_default_template_is_agent_sandbox() {
         let v = serde_json::from_value::<BatchParams>(serde_json::json!({
-            "provider": "npub1abc",
+            "providers": ["npub1abc"],
             "tokens": ["t1", "t2"],
         }))
         .unwrap();
         assert_eq!(v.template, "agent-sandbox");
         assert_eq!(v.tier, "basic");
         assert_eq!(v.tokens.as_ref().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn batch_params_accept_several_providers() {
+        let v = serde_json::from_value::<BatchParams>(serde_json::json!({
+            "providers": ["npub1abc", "npub1def", "npub1ghi"],
+            "tokens": ["t1", "t2", "t3"],
+        }))
+        .unwrap();
+        assert_eq!(v.providers.len(), 3);
     }
 
     #[test]
@@ -672,7 +697,7 @@ mod tests {
     #[test]
     fn batch_params_split_mode_carries_through() {
         let v = serde_json::from_value::<BatchParams>(serde_json::json!({
-            "provider": "npub1abc",
+            "providers": ["npub1abc"],
             "split_token": "big-token",
             "shards": 5,
         }))

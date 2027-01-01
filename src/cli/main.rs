@@ -8,7 +8,7 @@ mod util;
 
 use commands::{
     adapter, batch, blossom, bootstrap, ci, deploy, exec, list, mcp, provider, spawn, status,
-    system, topup, wallet,
+    system, topup, verify, wallet,
 };
 
 /// Paygress CLI - Pay-per-Use Compute with Lightning + Nostr
@@ -45,6 +45,9 @@ enum Commands {
 
     /// Fan out N workloads in parallel
     Batch(batch::BatchArgs),
+
+    /// Run one command on several providers and compare their results
+    Verify(verify::VerifyArgs),
 
     /// Run a Model Context Protocol (MCP) server over stdio
     Mcp(mcp::McpArgs),
@@ -108,6 +111,7 @@ async fn main() {
         Commands::Topup(args) => topup::execute(args, cli.verbose).await,
         Commands::Status(args) => status::execute(args, cli.verbose).await,
         Commands::Batch(args) => batch::execute(args, cli.verbose).await,
+        Commands::Verify(args) => verify::execute(args, cli.verbose).await,
         Commands::Mcp(args) => mcp::execute(args, cli.verbose).await,
         Commands::Adapter(args) => adapter::execute(args, cli.verbose).await,
         Commands::Ci(args) => ci::execute(args, cli.verbose).await,

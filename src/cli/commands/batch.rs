@@ -18,9 +18,11 @@ use paygress::nostr::{
 
 #[derive(Args)]
 pub struct BatchArgs {
-    /// Provider ID
-    #[arg(long)]
-    pub provider: String,
+    /// Provider ID. Repeat it to spread shards over several providers:
+    /// the same job agreeing on unrelated machines is evidence no single
+    /// operator can produce.
+    #[arg(long = "provider", required = true)]
+    pub providers: Vec<String>,
 
     /// Comma-separated Cashu tokens, one per shard
     #[arg(long, conflicts_with_all = ["tokens_file", "split_token"])]
@@ -46,9 +48,11 @@ pub struct BatchArgs {
     #[arg(long, default_value = "agent-sandbox")]
     pub template: String,
 
-    /// Output directory holding `shard-<i>/` subdirs and `shards.json`
-    #[arg(long, default_value = "./paygress-batch")]
-    pub output: PathBuf,
+    /// Output directory for the run's report: `shard-<i>/` subdirs and
+    /// `shards.json` from `batch` (default ./paygress-batch), `verify.json`
+    /// from `verify` (default ./paygress-verify)
+    #[arg(long)]
+    pub output: Option<PathBuf>,
 
     /// Per-shard spawn timeout (seconds)
     #[arg(long, default_value_t = 120)]
@@ -102,6 +106,9 @@ impl ShardStatus {
 #[derive(Debug, Clone, Serialize)]
 pub struct ShardManifestEntry {
     pub index: usize,
+    /// Which provider served this shard. `None` only when the shard was
+    /// lost before it was assigned one.
+    pub provider: Option<String>,
     pub status: ShardStatus,
     pub host: Option<String>,
     pub ssh_port: Option<u16>,
@@ -116,7 +123,7 @@ pub struct ShardManifestEntry {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ShardManifest {
-    pub provider_npub: String,
+    pub providers: Vec<String>,
     pub template: String,
     pub tier: String,
     pub shard_count: usize,
@@ -177,7 +184,7 @@ pub async fn materialize_tokens(args: &BatchArgs) -> Result<Vec<String>> {
 }
 
 pub struct FanOutConfig {
-    pub provider: String,
+    pub providers: Vec<String>,
     pub tier: String,
     pub template: String,
     pub image: String,
@@ -189,6 +196,7 @@ pub struct FanOutConfig {
 
 pub struct ShardSpawn {
     pub index: usize,
+    pub provider: String,
     pub ssh_user: String,
     pub ssh_pass: String,
     pub outcome: Result<NostrSpawnOutcome>,
@@ -199,12 +207,23 @@ pub enum ShardResult {
     JoinError(String),
 }
 
+/// Round-robin, so consecutive shards land on different machines and a
+/// batch of identical jobs is spread as widely as the provider list allows.
+/// `execute` rejects an empty list; this stays total rather than panicking
+/// if one reaches it another way.
+fn provider_for_shard(providers: &[String], index: usize) -> &str {
+    if providers.is_empty() {
+        return "";
+    }
+    &providers[index % providers.len()]
+}
+
 /// One pod per token, concurrently; each shard opens its own relay
 /// connection. Results are unordered — the caller sorts by index.
 pub async fn fan_out_spawns(cfg: &FanOutConfig, tokens: Vec<String>) -> Vec<ShardResult> {
     let mut handles = Vec::with_capacity(tokens.len());
     for (index, token) in tokens.into_iter().enumerate() {
-        let provider = cfg.provider.clone();
+        let provider = provider_for_shard(&cfg.providers, index).to_string();
         let params = NostrSpawnParams {
             tier: cfg.tier.clone(),
             token,
@@ -226,6 +245,7 @@ pub async fn fan_out_spawns(cfg: &FanOutConfig, tokens: Vec<String>) -> Vec<Shar
                 nostr_spawn_round_trip(&provider, params, relays, nostr_key, timeout).await;
             ShardSpawn {
                 index,
+                provider,
                 ssh_user,
                 ssh_pass,
                 outcome,
@@ -245,18 +265,19 @@ pub async fn fan_out_spawns(cfg: &FanOutConfig, tokens: Vec<String>) -> Vec<Shar
 
 fn manifest_entry_from_success(
     index: usize,
-    host_address_fallback: &str,
+    provider: &str,
     ssh_user: &str,
     ssh_pass: &str,
     access: AccessDetailsContent,
 ) -> ShardManifestEntry {
     let host = if access.host_address.is_empty() {
-        host_address_fallback.to_string()
+        provider.to_string()
     } else {
         access.host_address
     };
     ShardManifestEntry {
         index,
+        provider: Some(provider.to_string()),
         status: ShardStatus::Spawned,
         host: Some(host),
         ssh_port: Some(access.node_port),
@@ -272,23 +293,26 @@ fn manifest_entry_from_success(
 
 fn manifest_entry_from_error(
     index: usize,
+    provider: &str,
     status: ShardStatus,
     err: ErrorResponseContent,
 ) -> ShardManifestEntry {
     ShardManifestEntry {
         error_type: Some(err.error_type),
         error_message: Some(err.message),
-        ..manifest_entry_status_only(index, status, None)
+        ..manifest_entry_status_only(index, Some(provider), status, None)
     }
 }
 
 fn manifest_entry_status_only(
     index: usize,
+    provider: Option<&str>,
     status: ShardStatus,
     message: Option<String>,
 ) -> ShardManifestEntry {
     ShardManifestEntry {
         index,
+        provider: provider.map(str::to_string),
         status,
         host: None,
         ssh_port: None,
@@ -302,36 +326,40 @@ fn manifest_entry_status_only(
     }
 }
 
-fn manifest_entry(cfg: &FanOutConfig, result: ShardResult) -> ShardManifestEntry {
+pub fn manifest_entry(cfg: &FanOutConfig, result: ShardResult) -> ShardManifestEntry {
     let spawn = match result {
         ShardResult::Done(s) => *s,
         // The index is lost with the task, so a joined-panic shard
-        // reports as shard 0.
+        // reports as shard 0 and names no provider.
         ShardResult::JoinError(msg) => {
-            return manifest_entry_status_only(0, ShardStatus::JoinError, Some(msg))
+            return manifest_entry_status_only(0, None, ShardStatus::JoinError, Some(msg))
         }
     };
     let ShardSpawn {
         index,
+        provider,
         ssh_user,
         ssh_pass,
         outcome,
     } = spawn;
+    let p = Some(provider.as_str());
 
     match outcome {
         Ok(NostrSpawnOutcome::Success(access)) => {
-            manifest_entry_from_success(index, &cfg.provider, &ssh_user, &ssh_pass, access)
+            manifest_entry_from_success(index, &provider, &ssh_user, &ssh_pass, access)
         }
         Ok(NostrSpawnOutcome::ProviderError(err)) => {
-            manifest_entry_from_error(index, ShardStatus::ProviderError, err)
+            manifest_entry_from_error(index, &provider, ShardStatus::ProviderError, err)
         }
         Ok(NostrSpawnOutcome::ProviderOffline) => manifest_entry_status_only(
             index,
+            p,
             ShardStatus::Offline,
             Some("provider's heartbeat did not appear within the live window".to_string()),
         ),
         Ok(NostrSpawnOutcome::Timeout) => manifest_entry_status_only(
             index,
+            p,
             ShardStatus::Timeout,
             Some(format!(
                 "no response within {}s; token may have been spent",
@@ -340,11 +368,12 @@ fn manifest_entry(cfg: &FanOutConfig, result: ShardResult) -> ShardManifestEntry
         ),
         Ok(NostrSpawnOutcome::UnknownResponse(s)) => manifest_entry_status_only(
             index,
+            p,
             ShardStatus::UnknownResponse,
             Some(format!("body: {}", s.chars().take(200).collect::<String>())),
         ),
         Err(e) => {
-            manifest_entry_status_only(index, ShardStatus::TransportError, Some(e.to_string()))
+            manifest_entry_status_only(index, p, ShardStatus::TransportError, Some(e.to_string()))
         }
     }
 }
@@ -366,7 +395,7 @@ pub async fn execute(args: BatchArgs, _verbose: bool) -> Result<()> {
     let tokens = materialize_tokens(&args).await?;
     let n = tokens.len();
     let BatchArgs {
-        provider,
+        providers,
         tier,
         template,
         image,
@@ -377,8 +406,12 @@ pub async fn execute(args: BatchArgs, _verbose: bool) -> Result<()> {
         relays,
         ..
     } = args;
+    if providers.is_empty() {
+        anyhow::bail!("at least one --provider is required");
+    }
+    let output = output.unwrap_or_else(|| PathBuf::from("./paygress-batch"));
     let cfg = FanOutConfig {
-        provider: provider.clone(),
+        providers: providers.clone(),
         tier: tier.clone(),
         template: template.clone(),
         image,
@@ -390,7 +423,10 @@ pub async fn execute(args: BatchArgs, _verbose: bool) -> Result<()> {
 
     println!("{}", "Paygress Batch Coordinator".blue().bold());
     println!("{}", "-".repeat(50).blue());
-    println!("  Provider:    {}", provider.cyan());
+    for (i, p) in providers.iter().enumerate() {
+        let label = if i == 0 { "Providers:" } else { "" };
+        println!("  {:<12} {}", label, p.cyan());
+    }
     println!("  Template:    {}", template.cyan());
     println!("  Tier:        {}", tier);
     println!("  Shards:      {}", n);
@@ -412,7 +448,7 @@ pub async fn execute(args: BatchArgs, _verbose: bool) -> Result<()> {
         .filter(|e| e.status == ShardStatus::Spawned)
         .count();
     let manifest = ShardManifest {
-        provider_npub: provider,
+        providers,
         template,
         tier,
         shard_count: n,
@@ -454,10 +490,12 @@ fn print_summary(manifest: &ShardManifest, manifest_path: &std::path::Path) {
             ShardStatus::Spawned => e.status.as_str().green().to_string(),
             _ => e.status.as_str().red().to_string(),
         };
+        let provider = e.provider.as_deref().unwrap_or("-");
+        let short: String = provider.chars().take(12).collect();
         match (&e.host, e.ssh_port) {
             (Some(host), Some(port)) => println!(
-                "  shard-{:<3} {:<10} {}:{}",
-                e.index, status_label, host, port
+                "  shard-{:<3} {:<12} {:<10} {}:{}",
+                e.index, short, status_label, host, port
             ),
             _ => {
                 let detail = e
@@ -465,7 +503,10 @@ fn print_summary(manifest: &ShardManifest, manifest_path: &std::path::Path) {
                     .as_deref()
                     .or(e.error_type.as_deref())
                     .unwrap_or("");
-                println!("  shard-{:<3} {:<10} {}", e.index, status_label, detail);
+                println!(
+                    "  shard-{:<3} {:<12} {:<10} {}",
+                    e.index, short, status_label, detail
+                );
             }
         }
     }
@@ -477,14 +518,14 @@ mod tests {
 
     fn base_args() -> BatchArgs {
         BatchArgs {
-            provider: "npub1abc".to_string(),
+            providers: vec!["npub1abc".to_string()],
             tokens: None,
             tokens_file: None,
             split_token: None,
             shards: None,
             tier: "basic".to_string(),
             template: "agent-sandbox".to_string(),
-            output: PathBuf::from("/tmp/paygress-batch-test"),
+            output: Some(PathBuf::from("/tmp/paygress-batch-test")),
             timeout_secs: 120,
             image: "ubuntu:22.04".to_string(),
             nostr_key: None,
@@ -594,8 +635,9 @@ mod tests {
             host_address: "10.0.0.7".to_string(),
             template_ports: vec![],
         };
-        let e = manifest_entry_from_success(3, "fallback-host", "user", "pw", access);
+        let e = manifest_entry_from_success(3, "npub1provider", "user", "pw", access);
         assert_eq!(e.index, 3);
+        assert_eq!(e.provider.as_deref(), Some("npub1provider"));
         assert_eq!(e.status, ShardStatus::Spawned);
         assert_eq!(e.host.as_deref(), Some("10.0.0.7"));
         assert_eq!(e.ssh_port, Some(30042));
@@ -667,14 +709,35 @@ mod tests {
     }
 
     #[test]
+    fn shards_round_robin_over_the_provider_list() {
+        let providers = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        let assigned: Vec<&str> = (0..7).map(|i| provider_for_shard(&providers, i)).collect();
+        assert_eq!(assigned, ["a", "b", "c", "a", "b", "c", "a"]);
+    }
+
+    #[test]
+    fn a_single_provider_takes_every_shard() {
+        let providers = vec!["only".to_string()];
+        assert_eq!(provider_for_shard(&providers, 0), "only");
+        assert_eq!(provider_for_shard(&providers, 9), "only");
+    }
+
+    #[test]
+    fn an_empty_provider_list_does_not_panic() {
+        // `execute` rejects this; the helper must stay total regardless.
+        assert_eq!(provider_for_shard(&[], 3), "");
+    }
+
+    #[test]
     fn manifest_entry_error_carries_error_fields() {
         let err = ErrorResponseContent {
             error_type: "token_already_spent".to_string(),
             message: "this Cashu token was already redeemed".to_string(),
             details: None,
         };
-        let e = manifest_entry_from_error(2, ShardStatus::ProviderError, err);
+        let e = manifest_entry_from_error(2, "npub1provider", ShardStatus::ProviderError, err);
         assert_eq!(e.index, 2);
+        assert_eq!(e.provider.as_deref(), Some("npub1provider"));
         assert_eq!(e.status, ShardStatus::ProviderError);
         assert_eq!(e.error_type.as_deref(), Some("token_already_spent"));
         assert!(e.host.is_none());
