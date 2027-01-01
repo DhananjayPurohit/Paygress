@@ -212,6 +212,7 @@ fn build_multi_config(
         provider_name: provider_name.clone(),
         provider_location: None,
         capabilities: vec!["lxc".to_string(), "vm".to_string()],
+        available_images: Vec::new(),
         specs,
         whitelisted_mints: mints,
         heartbeat_interval_secs: 60,
@@ -229,6 +230,8 @@ fn build_multi_config(
         lightning_address: args.lightning_address.clone(),
         kvm_base_image_path: None,
         kvm_base_image_url: None,
+        // Matches the serde default a config without the field parses to.
+        min_free_disk_gb: 10,
     }
 }
 

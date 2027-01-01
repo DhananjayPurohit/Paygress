@@ -258,6 +258,7 @@ impl PaygressMcpServer {
         let filter = if params.capability.is_some() || params.min_uptime.is_some() {
             Some(ProviderFilter {
                 capability: params.capability,
+                image: None,
                 min_uptime: params.min_uptime,
                 min_memory_mb: None,
                 min_cpu: None,
@@ -435,6 +436,12 @@ impl PaygressMcpServer {
                 "ssh_host": s.ssh_host,
                 "ssh_port": s.ssh_port,
                 "ssh_username": s.ssh_username,
+            }),
+            NostrStatusOutcome::ProviderError(err) => serde_json::json!({
+                "status": "provider_error",
+                "error_type": err.error_type,
+                "message": err.message,
+                "details": err.details,
             }),
             NostrStatusOutcome::UnparseableResponse(content) => serde_json::json!({
                 "status": "unknown_response",
